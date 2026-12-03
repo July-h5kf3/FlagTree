@@ -569,6 +569,96 @@ def test_mix_cv_cube_and_rint_cast():
     np.testing.assert_array_equal(out_q.cpu().numpy(), q_ref)
 
 
+@triton.jit
+def _fixpipe_pipelined_nd_and_deq_kernel(
+    A_ptr,
+    B_ptr,
+    Scales_ptr,
+    Out_nd_ptr,
+    Out_deq_ptr,
+):
+    a_l1 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
+    b_l1 = tle.dsa.alloc([16, 64, 32], tl.int8, tle.dsa.ascend.L1)
+    c0 = tle.dsa.alloc([128, 64], tl.int32, tle.dsa.ascend.L0C)
+
+    at = tle_raw.call("ascend_data_copy_gm2l1_nd2nz", A_ptr.to(tl.uint64), 1, 128, 128, 0, 128, 128, 1, 0,
+                      out=tle.dsa.to_tensor(a_l1, writable=True))
+    tle.dsa.to_buffer(at, bind_buffer=a_l1)
+    bt = tle_raw.call("ascend_data_copy_gm2l1_nd2nz", B_ptr.to(tl.uint64), 1, 64, 128, 0, 128, 64, 1, 0,
+                      out=tle.dsa.to_tensor(b_l1, writable=True))
+    tle.dsa.to_buffer(bt, bind_buffer=b_l1)
+    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, 0)
+    tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE2_MTE1, 0)
+
+    ar = tle.dsa.to_tensor(a_l1, writable=False)
+    br = tle.dsa.to_tensor(b_l1, writable=False)
+    for m_blk in tl.static_range(0, 8):
+        tle_raw.call("ascend_load_data_l12l0a", m_blk * 4 * 512, ar, m_blk, 0, 8, False, 4, 0, 0)
+    for kb in tl.static_range(0, 4):
+        tle_raw.call("ascend_load_data_l12l0b", kb * 4 * 512, br, kb * 4, 0, 1, False, 4, 0, 0)
+    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_M, 0)
+    tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_M, 0)
+
+    ct = tle_raw.call("ascend_mmad_s8", 0, 0, 128, 64, 128, False, 0, False, False, False, 0, False, False, True,
+                      out=tle.dsa.to_tensor(c0, writable=True))
+    tle.dsa.to_buffer(ct, bind_buffer=c0)
+    cf = tle.dsa.to_tensor(c0, writable=False)
+
+    # Back-to-back alternating ndNum=2 and ndNum=1 transfers without PIPE_FIX barrier.
+    for it in range(8):
+        base = Out_nd_ptr + it.to(tl.int64) * 3 * 4096
+        tle_raw.call("ascend_fixpipe_l0c2gm", base.to(tl.uint64), cf, 64, 64, 128, 64, QUANT_MODE_NO_QUANT, 0, 2, 4,
+                     4096, False, 0, False)
+        tle_raw.call("ascend_fixpipe_l0c2gm", (base + 2 * 4096).to(tl.uint64), cf, 64, 64, 128, 64, QUANT_MODE_NO_QUANT,
+                     0, 1, 0, 0, False, 0, False)
+
+    # Back-to-back DEQF16 transfers with distinct deqScalars without PIPE_FIX barrier.
+    for it in range(16):
+        sc = tl.load(Scales_ptr + it).to(tl.uint64)
+        tle_raw.call("ascend_fixpipe_l0c2gm", (Out_deq_ptr + it.to(tl.int64) * 8192).to(tl.uint64), cf, 64, 128, 128,
+                     64, QUANT_MODE_DEQF16, sc, 1, 0, 0, False, 0, False)
+    tle_raw.call("ascend_pipe_barrier", PIPE_TYPE_ALL)
+
+
+def test_fixpipe_back_to_back_pipelined():
+    gen = torch.Generator().manual_seed(202616)
+    a = torch.randint(-32, 32, (128, 128), dtype=torch.int8, generator=gen)
+    b = torch.randint(-32, 32, (64, 128), dtype=torch.int8, generator=gen)
+    ref_full = a.numpy().astype(np.int32) @ b.numpy().astype(np.int32).T
+    ref0, ref1 = ref_full[:64], ref_full[64:]
+
+    scales = [((-1)**i) * (2.0**(-(i % 6) - 4)) for i in range(16)]
+    scale_bits = [_encode_deq_scalar(s) for s in scales]
+    scales_npu = torch.tensor(scale_bits, dtype=torch.int64, device=DEVICE)
+
+    out_nd = torch.full((8 * 3 * 4096 + 4096, ), -777, dtype=torch.int32, device=DEVICE)
+    out_deq = torch.empty((16, 128, 64), dtype=torch.float16, device=DEVICE)
+    _fixpipe_pipelined_nd_and_deq_kernel[(1, )](
+        a.to(DEVICE),
+        b.to(DEVICE),
+        scales_npu,
+        out_nd,
+        out_deq,
+        num_warps=1,
+        enable_auto_bind_sub_block=False,
+        disable_auto_inject_block_sync=True,
+        multibuffer=False,
+    )
+    out_nd_cpu = out_nd.cpu().numpy()
+    for it in range(8):
+        base = it * 3 * 4096
+        np.testing.assert_array_equal(out_nd_cpu[base:base + 4096].reshape(64, 64), ref0)
+        np.testing.assert_array_equal(out_nd_cpu[base + 4096:base + 8192].reshape(64, 64), ref1)
+        np.testing.assert_array_equal(out_nd_cpu[base + 8192:base + 12288].reshape(64, 64), ref0)
+    np.testing.assert_array_equal(out_nd_cpu[8 * 3 * 4096:], -777)
+
+    out_deq_cpu = out_deq.cpu().numpy()
+    for it, bits in enumerate(scale_bits):
+        eff = struct.unpack("f", struct.pack("I", bits))[0]
+        expected = (ref_full.astype(np.float32) * eff).astype(np.float16)
+        np.testing.assert_array_equal(out_deq_cpu[it], expected)
+
+
 def test_cube_custom_op_validation():
     from triton.experimental.tle.language.dsa.ascend.custom_ops.registry import (
         data_copy_gm2l1_nd2nz,
@@ -630,4 +720,5 @@ if __name__ == "__main__":
     test_cube_f16_bf16_gemm_and_fixpipe()
     test_cube_paged_pv_transpose()
     test_mix_cv_cube_and_rint_cast()
+    test_fixpipe_back_to_back_pipelined()
     print("All CANN native Cube custom op tests passed.")

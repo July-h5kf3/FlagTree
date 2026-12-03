@@ -1004,8 +1004,10 @@ class fixpipe_l0c2gm:
     The remaining 12 arguments expose every `AscendC::FixpipeParamsV220` field
     in struct declaration order, types, and units. `quantPre` must be a
     compile-time QuantMode integer; `isChannelSplit` must be False for
-    CFG_ROW_MAJOR. ND_PARA, DEQSCALE (for DEQF16), and the SDK's pre-copy
-    PIPE_FIX barrier match FixpipeL0C2GMImpl verbatim. No value is returned.
+    CFG_ROW_MAJOR. ND_PARA and DEQSCALE (for DEQF16) are configured per call
+    without inserting a PIPE_FIX barrier so consecutive transfers (for example
+    across double-buffered L0C banks) can pipeline; callers needing an explicit
+    PIPE_FIX drain can call `pipe_barrier(PIPE_TYPE_FIX)`. No value is returned.
     Note: BiShengIR automatically tracks PIPE_M <-> PIPE_FIX synchronization
     on compiler-allocated L0C (#cc) buffers; avoid emitting redundant manual
     HARD_EVENT_M_FIX / HARD_EVENT_FIX_M on eventID 0 for those buffers.

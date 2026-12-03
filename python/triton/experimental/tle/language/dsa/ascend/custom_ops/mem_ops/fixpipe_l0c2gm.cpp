@@ -27,11 +27,14 @@ fixpipe_l0c2gm_impl(uint64_t dst, memref_t<__cc__ SrcT, Rank> *src,
   uint64_t ndPara = static_cast<uint64_t>(dstNdStride) << 32;
   ndPara |= static_cast<uint64_t>(srcNdStride) << 16;
   ndPara |= static_cast<uint64_t>(ndNum);
+  // Omit pipe_barrier(PIPE_FIX) so back-to-back transfers across
+  // double-buffered L0C banks can overlap (matching AscendNPU-IR Fixpipe.cpp
+  // and FixpipeL0C2L1Impl); callers needing an explicit drain call
+  // pipe_barrier(PIPE_TYPE_FIX).
   set_nd_para(ndPara);
   if constexpr (QMode == QuantMode_t::DEQF16) {
     set_quant_pre(deqScalar);
   }
-  pipe_barrier(PIPE_FIX);
   __cc__ SrcT *srcPtr = src->aligned + src->offset;
   copy_matrix_cc_to_gm(reinterpret_cast<__gm__ DstT *>(dst), srcPtr, 0, nSize,
                        mSize, dstStride, srcStride, unitFlag, QMode,
