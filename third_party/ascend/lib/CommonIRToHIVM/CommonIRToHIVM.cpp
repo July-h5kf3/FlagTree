@@ -1418,25 +1418,25 @@ struct FixOffsetExtractAlignedPointerPattern
   }
 };
 
-/// Fold self-copies where a DPS op (e.g. `hivm.hir.custom`) already takes
-/// `bufferization.to_tensor %dst` as its DPS init operand and the caller
-/// writes its tensor result back to `%dst` via `tle.dsa.to_buffer`:
-///   %t   = bufferization.to_tensor %dst restrict writable
-///   %res = dps_op ins(...) outs(%t) -> tensor<...>
-///   %buf = bufferization.to_buffer %res
-///   hivm.hir.copy ins(%buf) outs(%dst)
-/// Rewrite the trailing `to_buffer + hivm.hir.copy` to
-/// `bufferization.materialize_in_destination %res in writable %dst {restrict}`
-/// so downstream one-shot bufferization updates `%dst` in-place without buffer
-/// cloning or illegal on-chip self-copies (e.g. cbuf->cbuf, cc->cc).
-struct FoldInPlaceSelfCopyPattern : public OpRewritePattern<hivm::CopyOp> {
+/// Rewrite `to_buffer + hivm.hir.copy` targeting an on-chip buffer (`#ub`,
+/// `#cbuf`, `#cc`) to `bufferization.materialize_in_destination %res in
+/// restrict writable %dst` so downstream one-shot bufferization can update
+/// `%dst` in-place without buffer cloning, double UB copies, or illegal
+/// on-chip self-copies (e.g. cbuf->cbuf, cc->cc).
+///
+/// When `res` is produced by a DPS op that already takes
+/// `bufferization.to_tensor %dst` as its init operand, also mark that
+/// `to_tensor` `restrict` and `writable` to guarantee in-place bufferization.
+struct FoldOnChipCopyToMaterializePattern
+    : public OpRewritePattern<hivm::CopyOp> {
   using OpRewritePattern<hivm::CopyOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(hivm::CopyOp copyOp,
                                 PatternRewriter &rewriter) const override {
     Value dst = copyOp.getDst();
     auto dstMemRefTy = dyn_cast<MemRefType>(dst.getType());
-    if (!dstMemRefTy || !isOnChipMemSpace(dstMemRefTy.getMemorySpace()))
+    if (!dstMemRefTy || !dstMemRefTy.hasStaticShape() ||
+        !isOnChipMemSpace(dstMemRefTy.getMemorySpace()))
       return failure();
 
     Operation *toBufOp = copyOp.getSrc().getDefiningOp();
@@ -1444,31 +1444,413 @@ struct FoldInPlaceSelfCopyPattern : public OpRewritePattern<hivm::CopyOp> {
     if (!res)
       return failure();
 
-    auto dpsOp = res.getDefiningOp<DestinationStyleOpInterface>();
-    if (!dpsOp)
+    auto resTy = dyn_cast<RankedTensorType>(res.getType());
+    if (!resTy || !resTy.hasStaticShape() ||
+        resTy.getShape() != dstMemRefTy.getShape() ||
+        resTy.getElementType() != dstMemRefTy.getElementType())
       return failure();
 
-    unsigned resIdx = cast<OpResult>(res).getResultNumber();
-    if (resIdx >= dpsOp.getNumDpsInits())
+    bool isSelfCopy = false;
+    if (auto dpsOp = res.getDefiningOp<DestinationStyleOpInterface>()) {
+      unsigned resIdx = cast<OpResult>(res).getResultNumber();
+      if (resIdx < dpsOp.getNumDpsInits()) {
+        if (auto toTensorOp = dpsOp.getDpsInitOperand(resIdx)
+                                  ->get()
+                                  .getDefiningOp<bufferization::ToTensorOp>()) {
+          if (areEquivalentMemRefs(getToTensorBuffer(toTensorOp), dst)) {
+            rewriter.modifyOpInPlace(toTensorOp, [&]() {
+              toTensorOp.setRestrict(true);
+              toTensorOp.setWritable(true);
+            });
+            isSelfCopy = true;
+          }
+        }
+      }
+    }
+
+    // Before TritonToLinalg runs (inside tt.func), only fold confirmed DPS
+    // self-copies so TritonToLinalg lowering is unaffected. After
+    // TritonToLinalg (inside func.func), fold all on-chip to_buffer copies.
+    if (!isSelfCopy && !copyOp->getParentOfType<func::FuncOp>())
       return failure();
 
-    auto toTensorOp = dpsOp.getDpsInitOperand(resIdx)
-                          ->get()
-                          .getDefiningOp<bufferization::ToTensorOp>();
-    if (!toTensorOp ||
-        !areEquivalentMemRefs(getToTensorBuffer(toTensorOp), dst))
-      return failure();
-
-    rewriter.modifyOpInPlace(toTensorOp, [&]() {
-      toTensorOp.setRestrict(true);
-      toTensorOp.setWritable(true);
-    });
     rewriter.create<bufferization::MaterializeInDestinationOp>(
         copyOp.getLoc(), Type{}, res, dst, /*restrict=*/true,
         /*writable=*/true);
     rewriter.eraseOp(copyOp);
     if (toBufOp->use_empty())
       rewriter.eraseOp(toBufOp);
+    return success();
+  }
+};
+
+/// Return the root allocation/argument underlying a memref view chain.
+static Value getMemRefRoot(Value memref) {
+  while (memref) {
+    if (auto sv = memref.getDefiningOp<memref::SubViewOp>()) {
+      memref = sv.getSource();
+    } else if (auto cast = memref.getDefiningOp<memref::CastOp>()) {
+      memref = cast.getSource();
+    } else if (auto ms = memref.getDefiningOp<memref::MemorySpaceCastOp>()) {
+      memref = ms.getSource();
+    } else if (auto rc = memref.getDefiningOp<memref::ReinterpretCastOp>()) {
+      memref = rc.getSource();
+    } else {
+      break;
+    }
+  }
+  return memref;
+}
+
+static bool isContiguousUBMemRef(MemRefType ty) {
+  if (!ty || !ty.hasStaticShape())
+    return false;
+  auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(ty.getMemorySpace());
+  if (!space || space.getAddressSpace() != hivm::AddressSpace::UB)
+    return false;
+  SmallVector<int64_t> strides;
+  int64_t offset = 0;
+  if (failed(ty.getStridesAndOffset(strides, offset)))
+    return false;
+  return strides.empty() || strides.back() == 1;
+}
+
+/// Return true if `op` is a binary elementwise arith op that can be lowered
+/// directly to an in-place DPS `hivm.hir.v*` op targeting a UB buffer.
+static bool isFuseableUBElementwise(Operation *op) {
+  if (!op || op->getNumResults() != 1 || op->getNumOperands() != 2)
+    return false;
+  auto resTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  if (!resTy || !resTy.hasStaticShape())
+    return false;
+  Type elemTy = resTy.getElementType();
+  bool isF16OrF32 = elemTy.isF16() || elemTy.isF32();
+  bool isI32 = elemTy.isInteger(32);
+
+  // Do not fuse if either operand is a linalg.fill so HFusion can still fold
+  // tensor-by-constant operations into scalar `vmuls`/`vadds`.
+  for (Value operand : op->getOperands()) {
+    if (operand.getDefiningOp<linalg::FillOp>())
+      return false;
+  }
+
+  if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+          arith::MaximumFOp, arith::MinimumFOp>(op))
+    return isF16OrF32;
+  if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op))
+    return isI32;
+  return false;
+}
+
+static Value createDPSHIVMElementwise(PatternRewriter &rewriter, Operation *op,
+                                      Value dstTensor) {
+  Location loc = op->getLoc();
+  Type resTy = op->getResult(0).getType();
+  ValueRange ins = op->getOperands();
+  if (isa<arith::AddFOp, arith::AddIOp>(op))
+    return rewriter
+        .create<hivm::VAddOp>(loc, TypeRange(resTy), ins, ValueRange(dstTensor))
+        ->getResult(0);
+  if (isa<arith::SubFOp, arith::SubIOp>(op))
+    return rewriter
+        .create<hivm::VSubOp>(loc, TypeRange(resTy), ins, ValueRange(dstTensor))
+        ->getResult(0);
+  if (isa<arith::MulFOp, arith::MulIOp>(op))
+    return rewriter
+        .create<hivm::VMulOp>(loc, TypeRange(resTy), ins, ValueRange(dstTensor))
+        ->getResult(0);
+  if (isa<arith::DivFOp>(op))
+    return rewriter
+        .create<hivm::VDivOp>(loc, TypeRange(resTy), ins, ValueRange(dstTensor))
+        ->getResult(0);
+  if (isa<arith::MaximumFOp>(op))
+    return rewriter
+        .create<hivm::VMaxOp>(loc, TypeRange(resTy), ins, ValueRange(dstTensor))
+        ->getResult(0);
+  if (isa<arith::MinimumFOp>(op))
+    return rewriter
+        .create<hivm::VMinOp>(loc, TypeRange(resTy), ins, ValueRange(dstTensor))
+        ->getResult(0);
+  llvm_unreachable("unsupported op in createDPSHIVMElementwise");
+}
+
+static bool hasInterveningMemoryEffects(Operation *from, Operation *to) {
+  if (from->getBlock() != to->getBlock())
+    return true;
+  for (Operation *cur = from->getNextNode(); cur && cur != to;
+       cur = cur->getNextNode()) {
+    if (!isMemoryEffectFree(cur))
+      return true;
+  }
+  return false;
+}
+
+static bool hasAliasReadAfter(Value dst, Operation *afterOp) {
+  Value dstRoot = getMemRefRoot(dst);
+  // Check whether any `bufferization.to_tensor` on the same root memref has a
+  // use strictly after `afterOp` in its block (or after an enclosing `scf.if`).
+  Operation *anchor = afterOp;
+  while (anchor) {
+    bool aliasRead = false;
+    for (Operation *cur = anchor->getNextNode(); cur;
+         cur = cur->getNextNode()) {
+      cur->walk([&](Operation *nested) {
+        for (Value operand : nested->getOperands()) {
+          if (auto tt = operand.getDefiningOp<bufferization::ToTensorOp>()) {
+            if (getMemRefRoot(getToTensorBuffer(tt)) == dstRoot) {
+              aliasRead = true;
+              return WalkResult::interrupt();
+            }
+          }
+        }
+        return WalkResult::advance();
+      });
+      if (aliasRead)
+        return true;
+    }
+    anchor = dyn_cast_or_null<scf::IfOp>(anchor->getParentOp());
+  }
+  return false;
+}
+
+/// Sink large constant `linalg.fill` ops hoisted into an outer block into the
+/// cold `scf.if` branch blocks where they are actually used. Without this,
+/// constant fills for empty-sequence or tail-masking branches remain live
+/// across hot loops and permanently pin large UB regions, inducing false
+/// MTE3->MTE2 buffer aliasing stalls during memory planning.
+struct SinkColdConstantFillPattern : public OpRewritePattern<linalg::FillOp> {
+  using OpRewritePattern<linalg::FillOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::FillOp fillOp,
+                                PatternRewriter &rewriter) const override {
+    if (!fillOp->getParentOfType<func::FuncOp>())
+      return failure();
+    if (fillOp.getNumResults() != 1 || fillOp->use_empty())
+      return failure();
+    if (!fillOp.getDpsInputOperand(0)->get().getDefiningOp<arith::ConstantOp>())
+      return failure();
+    auto emptyOp =
+        fillOp.getDpsInitOperand(0)->get().getDefiningOp<tensor::EmptyOp>();
+    if (!emptyOp)
+      return failure();
+
+    auto resTy = dyn_cast<RankedTensorType>(fillOp.getResult(0).getType());
+    if (!resTy || !resTy.hasStaticShape() ||
+        !resTy.getElementType().isIntOrFloat())
+      return failure();
+    int64_t byteSize = resTy.getNumElements() *
+                       std::max<int64_t>(1, resTy.getElementTypeBitWidth() / 8);
+    if (byteSize < 1024)
+      return failure();
+
+    Region *fillRegion = fillOp->getParentRegion();
+    // Map each use to the branch block of the outermost `scf.if` nested
+    // strictly inside `fillRegion`. Bail out if any use is not guarded by such
+    // an `scf.if`.
+    SmallVector<std::pair<OpOperand *, Block *>> useBlocks;
+    SmallVector<Block *> uniqueBlocks;
+    DenseMap<Block *, SmallVector<OpOperand *>> blockToUses;
+
+    for (OpOperand &use : fillOp.getResult(0).getUses()) {
+      Operation *cur = use.getOwner();
+      Block *targetBranchBlock = nullptr;
+      while (cur && cur->getParentRegion() != fillRegion) {
+        Operation *parent = cur->getParentOp();
+        if (auto ifOp = dyn_cast_or_null<scf::IfOp>(parent)) {
+          targetBranchBlock = cur->getBlock();
+        }
+        cur = parent;
+      }
+      if (!cur || !targetBranchBlock)
+        return failure();
+      if (!blockToUses.count(targetBranchBlock))
+        uniqueBlocks.push_back(targetBranchBlock);
+      blockToUses[targetBranchBlock].push_back(&use);
+    }
+
+    if (uniqueBlocks.empty())
+      return failure();
+
+    Location loc = fillOp.getLoc();
+    Value scalarVal = fillOp.getDpsInputOperand(0)->get();
+    for (Block *branchBlock : uniqueBlocks) {
+      rewriter.setInsertionPointToStart(branchBlock);
+      Value localEmpty = rewriter.create<tensor::EmptyOp>(
+          loc, resTy.getShape(), resTy.getElementType());
+      Value localFill = rewriter
+                            .create<linalg::FillOp>(loc, ValueRange{scalarVal},
+                                                    ValueRange{localEmpty})
+                            .getResult(0);
+      for (OpOperand *use : blockToUses[branchBlock]) {
+        rewriter.modifyOpInPlace(use->getOwner(),
+                                 [&]() { use->set(localFill); });
+      }
+    }
+
+    rewriter.eraseOp(fillOp);
+    if (emptyOp->use_empty())
+      rewriter.eraseOp(emptyOp);
+    return success();
+  }
+};
+
+/// Sink a single-use `bufferization.materialize_in_destination` targeting a UB
+/// buffer into both branches of a producing `scf.if` when every branch yields a
+/// single-use fuseable elementwise producer. This allows
+/// `FuseElementwiseIntoMaterializePattern` to bufferize both branches directly
+/// in-place into `dst`, eliminating the yielded temporary UB buffer and
+/// trailing `copy_ubuf_to_ubuf`.
+struct SinkMaterializeIntoIfPattern
+    : public OpRewritePattern<bufferization::MaterializeInDestinationOp> {
+  using OpRewritePattern<
+      bufferization::MaterializeInDestinationOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(bufferization::MaterializeInDestinationOp matOp,
+                                PatternRewriter &rewriter) const override {
+    if (!matOp->getParentOfType<func::FuncOp>() || matOp->getNumResults() != 0)
+      return failure();
+    Value dst = matOp.getDest();
+    auto dstTy = dyn_cast<MemRefType>(dst.getType());
+    if (!isContiguousUBMemRef(dstTy))
+      return failure();
+
+    Value src = matOp.getSource();
+    if (!src.hasOneUse())
+      return failure();
+    auto ifOp = src.getDefiningOp<scf::IfOp>();
+    if (!ifOp || ifOp.getElseRegion().empty())
+      return failure();
+    if (hasInterveningMemoryEffects(ifOp, matOp))
+      return failure();
+    if (hasAliasReadAfter(dst, matOp))
+      return failure();
+
+    // `dst` must dominate `ifOp` (cannot be defined between `ifOp` and
+    // `matOp`).
+    if (Operation *dstDef = dst.getDefiningOp()) {
+      if (dstDef->getBlock() == ifOp->getBlock() &&
+          !dstDef->isBeforeInBlock(ifOp))
+        return failure();
+    }
+
+    unsigned resIdx = cast<OpResult>(src).getResultNumber();
+    auto thenYield = cast<scf::YieldOp>(ifOp.thenBlock()->getTerminator());
+    auto elseYield = cast<scf::YieldOp>(ifOp.elseBlock()->getTerminator());
+    Value thenVal = thenYield.getOperand(resIdx);
+    Value elseVal = elseYield.getOperand(resIdx);
+
+    auto canFuseBranchVal = [](Value v, Block *branchBlock) {
+      if (!v.hasOneUse())
+        return false;
+      Operation *def = v.getDefiningOp();
+      if (!def || def->getBlock() != branchBlock)
+        return false;
+      return isFuseableUBElementwise(def);
+    };
+    if (!canFuseBranchVal(thenVal, ifOp.thenBlock()) ||
+        !canFuseBranchVal(elseVal, ifOp.elseBlock()))
+      return failure();
+
+    // Emit `materialize_in_destination` at the end of both branches.
+    rewriter.setInsertionPoint(thenYield);
+    rewriter.create<bufferization::MaterializeInDestinationOp>(
+        matOp.getLoc(), Type{}, thenVal, dst, /*restrict=*/true,
+        /*writable=*/true);
+    rewriter.setInsertionPoint(elseYield);
+    rewriter.create<bufferization::MaterializeInDestinationOp>(
+        matOp.getLoc(), Type{}, elseVal, dst, /*restrict=*/true,
+        /*writable=*/true);
+
+    // Rebuild `ifOp` without result `resIdx`.
+    SmallVector<Type> newTypes;
+    SmallVector<Value> newThenOperands;
+    SmallVector<Value> newElseOperands;
+    for (unsigned i = 0; i < ifOp.getNumResults(); ++i) {
+      if (i == resIdx)
+        continue;
+      newTypes.push_back(ifOp.getResult(i).getType());
+      newThenOperands.push_back(thenYield.getOperand(i));
+      newElseOperands.push_back(elseYield.getOperand(i));
+    }
+
+    rewriter.modifyOpInPlace(
+        thenYield, [&]() { thenYield->setOperands(newThenOperands); });
+    rewriter.modifyOpInPlace(
+        elseYield, [&]() { elseYield->setOperands(newElseOperands); });
+
+    rewriter.setInsertionPoint(ifOp);
+    auto newIf =
+        rewriter.create<scf::IfOp>(ifOp.getLoc(), newTypes, ifOp.getCondition(),
+                                   /*withElseRegion=*/true);
+    if (!newIf.getThenRegion().empty())
+      rewriter.eraseBlock(&newIf.getThenRegion().front());
+    rewriter.inlineRegionBefore(ifOp.getThenRegion(), newIf.getThenRegion(),
+                                newIf.getThenRegion().end());
+    if (!newIf.getElseRegion().empty())
+      rewriter.eraseBlock(&newIf.getElseRegion().front());
+    rewriter.inlineRegionBefore(ifOp.getElseRegion(), newIf.getElseRegion(),
+                                newIf.getElseRegion().end());
+
+    unsigned newIdx = 0;
+    for (unsigned i = 0; i < ifOp.getNumResults(); ++i) {
+      if (i == resIdx)
+        continue;
+      ifOp.getResult(i).replaceAllUsesWith(newIf.getResult(newIdx++));
+    }
+
+    rewriter.eraseOp(matOp);
+    rewriter.eraseOp(ifOp);
+    return success();
+  }
+};
+
+/// Rewrite a single-use binary elementwise `arith.*` op feeding a UB
+/// `bufferization.materialize_in_destination` into an in-place DPS
+/// `hivm.hir.v*` op whose `outs` operand is `bufferization.to_tensor %dst
+/// restrict writable`. This avoids allocating an extra temporary UB buffer and
+/// eliminates the trailing `copy_ubuf_to_ubuf` + `pipe_barrier<PIPE_V>`.
+struct FuseElementwiseIntoMaterializePattern
+    : public OpRewritePattern<bufferization::MaterializeInDestinationOp> {
+  using OpRewritePattern<
+      bufferization::MaterializeInDestinationOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(bufferization::MaterializeInDestinationOp matOp,
+                                PatternRewriter &rewriter) const override {
+    if (!matOp->getParentOfType<func::FuncOp>() || matOp->getNumResults() != 0)
+      return failure();
+    Value dst = matOp.getDest();
+    auto dstTy = dyn_cast<MemRefType>(dst.getType());
+    if (!isContiguousUBMemRef(dstTy))
+      return failure();
+
+    Value src = matOp.getSource();
+    if (!src.hasOneUse())
+      return failure();
+    Operation *prodOp = src.getDefiningOp();
+    if (!isFuseableUBElementwise(prodOp))
+      return failure();
+    if (hasInterveningMemoryEffects(prodOp, matOp))
+      return failure();
+    if (hasAliasReadAfter(dst, matOp))
+      return failure();
+
+    auto resTy = cast<RankedTensorType>(src.getType());
+    if (resTy.getShape() != dstTy.getShape() ||
+        resTy.getElementType() != dstTy.getElementType())
+      return failure();
+
+    // `dst` must dominate `prodOp`.
+    if (Operation *dstDef = dst.getDefiningOp()) {
+      if (dstDef->getBlock() == prodOp->getBlock() &&
+          !dstDef->isBeforeInBlock(prodOp))
+        return failure();
+    }
+
+    rewriter.setInsertionPoint(prodOp);
+    Value dstTensor = rewriter.create<bufferization::ToTensorOp>(
+        matOp.getLoc(), resTy, dst, /*restrict=*/true, /*writable=*/true);
+    Value dpsRes = createDPSHIVMElementwise(rewriter, prodOp, dstTensor);
+    rewriter.replaceOp(prodOp, dpsRes);
     return success();
   }
 };
@@ -1708,7 +2090,10 @@ void CommonIRToHIVMPass::runOnOperation() {
 
   APPLY_REWRITE_PATTERN(FoldStagingCopyPattern);
   APPLY_REWRITE_PATTERN(FixOffsetExtractAlignedPointerPattern,
-                        FoldInPlaceSelfCopyPattern);
+                        FoldOnChipCopyToMaterializePattern);
+  APPLY_REWRITE_PATTERN(SinkColdConstantFillPattern,
+                        SinkMaterializeIntoIfPattern,
+                        FuseElementwiseIntoMaterializePattern);
 
   // Infer mix_mode when TritonToLinalg defaulted to "aiv" (e.g. kernels using
   // explicit CUBE scopes, CUBE custom ops, or L1/L0C allocations without
